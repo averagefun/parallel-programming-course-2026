@@ -23,7 +23,14 @@ public final class Stage1 {
         index = new FlightIndex(schedule);
     }
 
-    static void main() throws IOException {
+    static void main(String[] args) throws IOException, InterruptedException {
+        // lab3.Stage1 [seq | static 2]
+
+        int threads = 0;
+        if (args.length == 2 && args[0].equals("static")) {
+            threads = Integer.parseInt(args[1]);
+        }
+
         Path data = Path.of("../data");
         var stage = new Stage1(Schedule.open(data.resolve("schedule.bin")));
         int queryNo = 0;
@@ -34,7 +41,7 @@ public final class Stage1 {
             int day = Integer.parseInt(fields[2]);
 
             long start = System.nanoTime();
-            Result result = stage.search(from, to, day);
+            Result result = stage.search(from, to, day, threads);
             List<Route> best = result.sortedRoutes();
             double ms = (System.nanoTime() - start) / 1_000_000.0;
 
@@ -46,16 +53,49 @@ public final class Stage1 {
         }
     }
 
-    private Result search(int from, int to, int day) {
-        Result result = new Result();
+    private Result search(int from, int to, int day, int threads) throws InterruptedException {
         if (from == to) {
-            return result;
+            return new Result();
         }
 
         int[] flights = index.from(from);
         int start = index.lowerBound(flights, (long) day * DAY_MINUTES);
-        int end = index.lowerBound(flights, (long) (day + 1) * DAY_MINUTES);
-        for (int i = start; i < end; i++) { // не включаем след день
+        int end = index.lowerBound(flights, (long) (day + 1) * DAY_MINUTES); // не включаем след день
+        if (threads == 0 || start == end) {
+            return searchRange(from, to, flights, start, end);
+        }
+        return searchStatic(from, to, flights, start, end, threads);
+    }
+
+    private Result searchStatic(int from, int to, int[] flights, int start, int end, int threads)
+            throws InterruptedException {
+        Thread[] workers = new Thread[threads];
+        Result[] partials = new Result[threads];
+        int flightCount = end - start;
+        for (int i = 0; i < threads; i++) {
+            int part = i;
+            int partStart = start + (int) ((long) flightCount * i / threads);
+            int partEnd = start + (int) ((long) flightCount * (i + 1) / threads);
+            workers[i] = new Thread(() -> partials[part] = searchRange(from, to, flights, partStart, partEnd));
+            workers[i].start();
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+
+        Result result = new Result();
+        for (Result partial : partials) {
+            if (partial == null) {
+                throw new IllegalStateException("thread did not finish range");
+            }
+            result.merge(partial);
+        }
+        return result;
+    }
+
+    private Result searchRange(int from, int to, int[] flights, int start, int end) {
+        Result result = new Result();
+        for (int i = start; i < end; i++) {
             int first = flights[i];
             int next = schedule.to(first);
             if (next == from) {
@@ -111,14 +151,29 @@ public final class Stage1 {
 
         void add(long price, long duration, int first, int second, int third) {
             count++;
+            if (makeRoomFor(price, duration, first, second, third)) {
+                best.add(new Route(price, duration, first, second, third));
+            }
+        }
+
+        void merge(Result other) {
+            count += other.count;
+            for (Route route : other.best) {
+                if (makeRoomFor(route.price, route.duration, route.first, route.second, route.third)) {
+                    best.add(route);
+                }
+            }
+        }
+
+        private boolean makeRoomFor(long price, long duration, int first, int second, int third) {
             if (best.size() == TOP_SIZE) {
                 Route worst = best.element();
                 if (worst.compareTo(price, duration, first, second, third) <= 0) {
-                    return;
+                    return false;
                 }
                 best.remove();
             }
-            best.add(new Route(price, duration, first, second, third));
+            return true;
         }
 
         List<Route> sortedRoutes() {
