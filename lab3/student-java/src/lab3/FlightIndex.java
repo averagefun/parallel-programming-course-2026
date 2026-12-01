@@ -7,7 +7,7 @@ final class FlightIndex {
 
     private final Schedule schedule;
     private final int[][] byFrom; // вылетаем из from, sort by dep
-    private final int[][] byPair; // пара from -> to, sort by dep
+    private final int[][] byPair; // пара (from, to), sort by dep
 
     FlightIndex(Schedule schedule) {
         this.schedule = schedule;
