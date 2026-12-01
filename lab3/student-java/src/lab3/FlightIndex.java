@@ -48,6 +48,21 @@ final class FlightIndex {
         return byPair[pair(from, to)];
     }
 
+    // dep(flight) >= minute
+    int lowerBound(int[] flights, long minute) {
+        int low = 0;
+        int high = flights.length;
+        while (low < high) {
+            int mid = low + (high - low) / 2;
+            if (schedule.dep(flights[mid]) < minute) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+
     private int pair(int from, int to) {
         return from * schedule.nAirports + to;
     }
