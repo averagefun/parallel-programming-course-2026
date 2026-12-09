@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import lab3.Answer.RouteResult;
@@ -16,7 +17,7 @@ import lab3.Answer.RouteResult;
 public class StudentAggregator implements Aggregator {
     private final Kit kit;
     private final long reserveNanos;
-    private final ExecutorService dispatcher = Executors.newSingleThreadExecutor();
+    private final ScheduledThreadPoolExecutor dispatcher = new ScheduledThreadPoolExecutor(1);
     private final ExecutorService workers;
     private final int workerLimit;
 
@@ -26,10 +27,12 @@ public class StudentAggregator implements Aggregator {
     private int activeWorkers;
     private CompletableFuture<Void> drained;
 
-    private record PriceRequest(Search search, PriceKey key, CompletableFuture<PriceResult> result, boolean retry) {}
+    private record PriceRequest(Search search, PriceKey key, CompletableFuture<PriceResult> result, boolean retry) {
+    }
 
     public StudentAggregator(Kit kit) {
         this.kit = kit;
+        dispatcher.setRemoveOnCancelPolicy(true);
         reserveNanos = TimeUnit.MILLISECONDS.toNanos(kit.intOption("reserveMs", 15));
         String mode = kit.options().getOrDefault("mode", "blocking");
         workerLimit = mode.equals("blocking") ? kit.intOption("pool", 200) : Integer.MAX_VALUE;
@@ -60,10 +63,24 @@ public class StudentAggregator implements Aggregator {
                 });
             }
         }
+        var taimer = dispatcher.schedule(() -> expirePending(search), remainingNanos(search), TimeUnit.NANOSECONDS);
         var answer = CompletableFuture.allOf(prices.values().toArray(CompletableFuture<?>[]::new))
-                .thenApply(ignored -> buildAnswer(search, prices));
+                .thenApply(ignored -> buildAnswer(search, prices))
+                .whenComplete((result, error) -> taimer.cancel(false));
         dispatchPending();
         return answer;
+    }
+
+    private void expirePending(Search search) {
+        var queued = pending.iterator();
+        while (queued.hasNext()) {
+            PriceRequest request = queued.next();
+            if (request.search() == search) {
+                queued.remove();
+                request.result().complete(PriceResult.TIMEOUT);
+            }
+        }
+        completeIfDrained();
     }
 
     private void dispatchPending() {
@@ -91,9 +108,7 @@ public class StudentAggregator implements Aggregator {
                     .whenCompleteAsync((price, error) -> finishRequest(request, price, error), dispatcher);
         }
 
-        if (drained != null && pending.isEmpty() && activeWorkers == 0) {
-            drained.complete(null);
-        }
+        completeIfDrained();
     }
 
     private void finishRequest(PriceRequest request, PriceResult price, Throwable error) {
@@ -152,6 +167,12 @@ public class StudentAggregator implements Aggregator {
             sum += price;
         }
         return allPriced ? RouteResult.priced(sum) : RouteResult.UNPRICED;
+    }
+
+    private void completeIfDrained() {
+        if (drained != null && pending.isEmpty() && activeWorkers == 0) {
+            drained.complete(null);
+        }
     }
 
     @Override
