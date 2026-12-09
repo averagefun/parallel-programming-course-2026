@@ -1,6 +1,7 @@
 package lab3;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -13,17 +14,27 @@ import java.util.concurrent.TimeUnit;
 import lab3.Answer.RouteResult;
 
 public class StudentAggregator implements Aggregator {
-    private final AirlineClient client;
+    private final Kit kit;
     private final long reserveNanos;
     private final ExecutorService dispatcher = Executors.newSingleThreadExecutor();
     private final ExecutorService workers;
+    private final int workerLimit;
+
+    // queue и счетчики апдейтит только диспетчер
+    private final ArrayDeque<PriceRequest> pending = new ArrayDeque<>();
+    private final Map<String, Integer> activeByAirline = new HashMap<>();
+    private int activeWorkers;
+    private CompletableFuture<Void> drained;
+
+    private record PriceRequest(Search search, PriceKey key, CompletableFuture<PriceResult> result, boolean retry) {}
 
     public StudentAggregator(Kit kit) {
-        client = kit.client();
+        this.kit = kit;
         reserveNanos = TimeUnit.MILLISECONDS.toNanos(kit.intOption("reserveMs", 15));
         String mode = kit.options().getOrDefault("mode", "blocking");
+        workerLimit = mode.equals("blocking") ? kit.intOption("pool", 200) : Integer.MAX_VALUE;
         workers = switch (mode) {
-            case "blocking" -> Executors.newFixedThreadPool(kit.intOption("pool", 200));
+            case "blocking" -> Executors.newFixedThreadPool(workerLimit);
             case "virtual" -> Executors.newVirtualThreadPerTaskExecutor();
             default -> throw new IllegalArgumentException("wrong mode");
         };
@@ -36,25 +47,81 @@ public class StudentAggregator implements Aggregator {
     }
 
     private CompletableFuture<Answer> startSearch(Search search) {
+        if (drained != null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("aggregator is closing"));
+        }
         Map<PriceKey, CompletableFuture<PriceResult>> prices = new HashMap<>();
         for (Search.Route route : search.routes()) {
             for (Flight flight : route.flights()) {
-                prices.computeIfAbsent(flight.priceKey(), key ->
-                        CompletableFuture.supplyAsync(() -> requestPrice(search, key), workers));
+                prices.computeIfAbsent(flight.priceKey(), key -> {
+                    var result = new CompletableFuture<PriceResult>();
+                    pending.addLast(new PriceRequest(search, key, result, false));
+                    return result;
+                });
             }
         }
-        return CompletableFuture.allOf(prices.values().toArray(CompletableFuture<?>[]::new))
+        var answer = CompletableFuture.allOf(prices.values().toArray(CompletableFuture<?>[]::new))
                 .thenApply(ignored -> buildAnswer(search, prices));
+        dispatchPending();
+        return answer;
+    }
+
+    private void dispatchPending() {
+        var queued = pending.iterator();
+        while (queued.hasNext()) {
+            PriceRequest request = queued.next();
+            if (remainingNanos(request.search()) <= 0) {
+                queued.remove();
+                request.result().complete(PriceResult.TIMEOUT);
+                continue;
+            }
+            if (activeWorkers >= workerLimit) {
+                break;
+            }
+
+            String airline = request.key().airline();
+            int active = activeByAirline.getOrDefault(airline, 0);
+            if (active >= kit.limit(airline)) {
+                continue;
+            }
+            queued.remove();
+            activeByAirline.put(airline, active + 1);
+            activeWorkers++;
+            CompletableFuture.supplyAsync(() -> requestPrice(request.search(), request.key()), workers)
+                    .whenCompleteAsync((price, error) -> finishRequest(request, price, error), dispatcher);
+        }
+
+        if (drained != null && pending.isEmpty() && activeWorkers == 0) {
+            drained.complete(null);
+        }
+    }
+
+    private void finishRequest(PriceRequest request, PriceResult price, Throwable error) {
+        activeWorkers--;
+        activeByAirline.compute(request.key().airline(), (airline, active) -> active == 1 ? null : active - 1);
+
+        if (error != null) {
+            request.result().completeExceptionally(error);
+        } else if (price.kind() == PriceResult.Kind.ERR && !request.retry() && remainingNanos(request.search()) > 0) {
+            pending.addLast(new PriceRequest(request.search(), request.key(), request.result(), true));
+        } else {
+            request.result().complete(price);
+        }
+        dispatchPending();
+    }
+
+    private long remainingNanos(Search search) {
+        return search.remainingNanos() - reserveNanos;
     }
 
     private PriceResult requestPrice(Search search, PriceKey key) {
-        long remaining = search.remainingNanos() - reserveNanos;
+        long remaining = remainingNanos(search);
         if (remaining <= 0) {
             return PriceResult.TIMEOUT;
         }
 
         try {
-            return client.get(key, search.id(), Duration.ofNanos(remaining));
+            return kit.client().get(key, search.id(), Duration.ofNanos(remaining));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return PriceResult.TIMEOUT;
@@ -89,6 +156,12 @@ public class StudentAggregator implements Aggregator {
 
     @Override
     public void close() {
+        var done = new CompletableFuture<Void>();
+        dispatcher.execute(() -> {
+            drained = done;
+            dispatchPending();
+        });
+        done.join();
         dispatcher.close();
         workers.close();
     }
