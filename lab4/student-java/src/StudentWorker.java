@@ -1,5 +1,7 @@
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 final class StudentWorker {
     private record Order(String id, String category, long amount, String status) {
@@ -62,6 +64,7 @@ final class StudentWorker {
 
     static void reduce(int partition, int level, Broker broker) throws Exception {
         Map<String, Long> totals = new HashMap<>();
+        Set<String> seen = new HashSet<>();
         int offset = broker.offset(partition);
         while (true) {
             Broker.Batch batch = broker.read(partition, offset, 64);
@@ -74,8 +77,12 @@ final class StudentWorker {
             }
 
             for (Broker.Record record : batch.records()) {
-                totals.merge(record.category(), record.value(), Long::sum);
+                // у дубля свой офсет, его тоже надо закоммитить
                 offset = record.offset() + 1;
+                if (level == 4 && !seen.add(record.key())) {
+                    continue;
+                }
+                totals.merge(record.category(), record.value(), Long::sum);
             }
             broker.commit(partition, offset);
         }
