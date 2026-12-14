@@ -1,3 +1,5 @@
+.idea
+lab4.iml
 **/out/
 __pycache__/
 /ref-java/
