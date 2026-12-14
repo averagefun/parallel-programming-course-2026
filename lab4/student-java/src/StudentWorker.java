@@ -7,6 +7,7 @@ final class StudentWorker {
     }
 
     static void map(Broker.Chunk chunk, int partitions, int level, Broker broker) throws Exception {
+        Map<String, Long> sums = new HashMap<>();
         for (String row : chunk.rows()) {
             String[] fields = row.split(",", -1);
             if (!fields[3].equals("PAID")) {
@@ -14,7 +15,17 @@ final class StudentWorker {
             }
             String category = fields[1];
             long amount = Long.parseLong(fields[2]);
-            broker.append(partition(category, partitions), fields[0], category, amount);
+            if (level == 1) {
+                broker.append(partition(category, partitions), fields[0], category, amount);
+            } else {
+                sums.merge(category, amount, Long::sum);
+            }
+        }
+
+        for (var entry : sums.entrySet()) {
+            String category = entry.getKey();
+            String key = chunk.id() + ":" + category;
+            broker.append(partition(category, partitions), key, category, entry.getValue());
         }
         broker.ack(chunk.tag());
     }
