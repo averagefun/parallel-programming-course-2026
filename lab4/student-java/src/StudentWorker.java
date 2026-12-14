@@ -2,23 +2,53 @@ import java.util.HashMap;
 import java.util.Map;
 
 final class StudentWorker {
+    private record Order(String id, String category, long amount, String status) {
+    }
+
     static int partition(String category, int partitions) {
         return Math.floorMod(category.hashCode(), partitions);
+    }
+
+    private static Order parse(String row) {
+        String[] fields = row.split(",", -1);
+        if (fields.length != 4 || fields[0].isBlank() || fields[1].isBlank()) {
+            return null;
+        }
+        String status = fields[3];
+        if (!status.equals("PAID") && !status.equals("PENDING") && !status.equals("CANCELLED")) {
+            return null;
+        }
+
+        String amount = fields[2];
+        for (int i = 0; i < amount.length(); i++) {
+            char digit = amount.charAt(i);
+            if (digit < '0' || digit > '9') {
+                return null;
+            }
+        }
+        try {
+            return new Order(fields[0], fields[1], Long.parseLong(amount), status);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     static void map(Broker.Chunk chunk, int partitions, int level, Broker broker) throws Exception {
         Map<String, Long> sums = new HashMap<>();
         for (String row : chunk.rows()) {
-            String[] fields = row.split(",", -1);
-            if (!fields[3].equals("PAID")) {
+            Order order = parse(row);
+            if (order == null) {
+                broker.dlq(row);
                 continue;
             }
-            String category = fields[1];
-            long amount = Long.parseLong(fields[2]);
+            if (!order.status().equals("PAID")) {
+                continue;
+            }
+            String category = order.category();
             if (level == 1) {
-                broker.append(partition(category, partitions), fields[0], category, amount);
+                broker.append(partition(category, partitions), order.id(), category, order.amount());
             } else {
-                sums.merge(category, amount, Long::sum);
+                sums.merge(category, order.amount(), Long::sum);
             }
         }
 
